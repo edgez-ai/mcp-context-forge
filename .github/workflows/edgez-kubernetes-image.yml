@@ -1,0 +1,90 @@
+name: EdgeZ Kubernetes ContextForge
+
+on:
+  push:
+    branches: [codex/contextforge-k8s-build]
+    paths:
+      - .github/workflows/edgez-kubernetes-image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: edgez-kubernetes-contextforge-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      AGENT_REVISION: b6acfc16bdb463a4867d8311f437dc33a106a247
+      CONTEXTFORGE_REVISION: ddc60dad6a825646bfb149c72d9d835fac80fceb
+      BASE_IMAGE: ghcr.io/ibm/mcp-context-forge:v1.1.2@sha256:8431f933a05e87f93f43b626c3a398882f4c61e511b346a6becefa4fadb4071e
+      IMAGE: ghcr.io/edgez-ai/contextforge-k8s:sha-${{ github.sha }}
+    steps:
+      # Preserve the schema and EdgeZ extensions shipped on the devices.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: edgez-ai/agent
+          ref: ${{ env.AGENT_REVISION }}
+          path: agent
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Build the standalone gateway
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C agent rev-parse HEAD:contextforge/upstream)" = "$CONTEXTFORGE_REVISION"
+          test "$(git -C agent/contextforge/upstream rev-parse HEAD)" = "$CONTEXTFORGE_REVISION"
+          test "$(cat agent/contextforge/gateway/upstream.rev)" = "$CONTEXTFORGE_REVISION"
+          python3 -m unittest discover -s agent/contextforge/gateway -q
+          docker buildx build --load \
+            --build-context contextforge-source=agent/contextforge/upstream \
+            --build-arg "GATEWAY_BASE_IMAGE=$BASE_IMAGE" \
+            --build-arg "VCS_REF=$AGENT_REVISION" \
+            --build-arg "CONTEXTFORGE_REVISION=$CONTEXTFORGE_REVISION" \
+            --label org.opencontainers.image.source=https://github.com/edgez-ai/mcp-context-forge \
+            --label "ai.edgez.contextforge.packaging-revision=$GITHUB_SHA" \
+            --tag "$IMAGE" agent/contextforge/gateway
+          test "$(docker image inspect "$IMAGE" --format '{{.Config.User}}')" = 10001:10001
+
+      - name: Verify the gateway starts with PostgreSQL and Redis
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'docker rm -f contextforge postgres redis >/dev/null 2>&1 || true; docker network rm contextforge-ci >/dev/null 2>&1 || true' EXIT
+          docker network create contextforge-ci
+          password=$(openssl rand -hex 32)
+          echo "::add-mask::$password"
+          docker run -d --name postgres --network contextforge-ci \
+            -e POSTGRES_PASSWORD="$password" -e POSTGRES_DB=contextforge postgres:16
+          docker run -d --name redis --network contextforge-ci redis:7.2 \
+            redis-server --requirepass "$password"
+          docker run -d --name contextforge --network contextforge-ci -p 127.0.0.1:4444:4444 \
+            -e DATABASE_URL="postgresql+psycopg://postgres:$password@postgres/contextforge" \
+            -e REDIS_URL="redis://:$password@redis/1" -e CACHE_TYPE=redis \
+            -e GUNICORN_WORKERS=1 -e PLATFORM_ADMIN_EMAIL=admin@example.invalid \
+            -e AUTH_REQUIRED=true -e MCP_CLIENT_AUTH_ENABLED=true -e MCP_REQUIRE_AUTH=true \
+            "$IMAGE"
+          curl --retry 60 --retry-all-errors --retry-delay 3 --max-time 5 -fsS http://127.0.0.1:4444/ready >/dev/null
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:4444/tools)" = 401
+          docker exec contextforge python3 /app/edgez-check-plugins.py
+
+      - name: Publish the tested image to GHCR
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          docker push "$IMAGE"
+          digest=$(docker buildx imagetools inspect "$IMAGE" --format '{{.Manifest.Digest}}')
+          test -n "$digest"
+          printf 'Image for Kubernetes: `%s@%s`\n' "${IMAGE%:*}" "$digest" >> "$GITHUB_STEP_SUMMARY"

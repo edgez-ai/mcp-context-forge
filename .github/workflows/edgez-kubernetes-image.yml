@@ -69,7 +69,8 @@ jobs:
           docker run -d --name contextforge --network contextforge-ci -p 127.0.0.1:4444:4444 \
             -e DATABASE_URL="postgresql+psycopg://postgres:$password@postgres/contextforge" \
             -e REDIS_URL="redis://:$password@redis/1" -e CACHE_TYPE=redis \
-            -e GUNICORN_WORKERS=1 -e PLATFORM_ADMIN_EMAIL=admin@example.invalid \
+            -e GUNICORN_WORKERS=1 -e PLATFORM_ADMIN_EMAIL=admin@example.com \
+            -e PLUGINS_ENABLED=true -e PLUGINS_CONFIG_FILE=/app/edgez-plugins.yaml \
             -e AUTH_REQUIRED=true -e MCP_CLIENT_AUTH_ENABLED=true -e MCP_REQUIRE_AUTH=true \
             "$IMAGE"
           curl --retry 60 --retry-all-errors --retry-delay 3 --max-time 5 -fsS http://127.0.0.1:4444/ready >/dev/null
